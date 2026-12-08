@@ -370,30 +370,43 @@ def stream_download_openslr(
     data_root: Path,
     *,
     include_cnceleb: bool = True,
+    include_cnceleb2: bool = True,
     include_aug: bool = True,
     libri_splits: tuple[str, ...] = ('train-clean-100', 'train-clean-360', 'train-other-500'),
 ) -> dict[str, Path]:
-    """Download & extract OpenSLR corpora into ``data_root`` in largest-first order to minimize peak disk."""
+    """Download & extract OpenSLR corpora into ``data_root`` with parallel dual-mirror aria2c."""
+    from concurrent.futures import ThreadPoolExecutor
+
     root = Path(data_root)
     root.mkdir(parents=True, exist_ok=True)
     markers = root / '.markers'
     markers.mkdir(exist_ok=True)
 
     cn_root = root / 'cnceleb'
-    if include_cnceleb:
+    if include_cnceleb and include_cnceleb2:
         # Extract largest split (CN-Celeb2 ~65GB) FIRST while SSD is emptiest, then delete archives immediately
         _stream_tar_gz(OPENSLR_URLS['cn-celeb2_parts'], cn_root, markers / 'cn-celeb2.done')
-        _stream_tar_gz(OPENSLR_URLS['cn-celeb1'], cn_root, markers / 'cn-celeb1.done')
 
+    jobs: list[tuple[tuple[str, ...] | str, Path, Path]] = []
+    if include_cnceleb:
+        jobs.append((OPENSLR_URLS['cn-celeb1'], cn_root, markers / 'cn-celeb1.done'))
     for split in libri_splits:
         if split not in ('train-clean-100', 'train-clean-360', 'train-other-500'):
             raise ValueError(f'Refusing to download non-training LibriSpeech split here: {split}')
-        _stream_tar_gz(OPENSLR_URLS[split], root, markers / f'{split}.done')
+        jobs.append((OPENSLR_URLS[split], root, markers / f'{split}.done'))
 
     musan_root = root / 'musan'
     rirs_root = root / 'RIRS_NOISES'
     if include_aug:
-        _stream_tar_gz(OPENSLR_URLS['musan'], root, markers / 'musan.done')
+        jobs.append((OPENSLR_URLS['musan'], root, markers / 'musan.done'))
+
+    # Download up to 2 archives concurrently to saturate OpenSLR mirrors without exceeding disk budget
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_stream_tar_gz, urls, dest, mk) for urls, dest, mk in jobs]
+        for fut in futs:
+            fut.result()
+
+    if include_aug:
         rirs_marker = markers / 'rirs_noises.done'
         if not rirs_marker.exists():
             if _aria2_available():

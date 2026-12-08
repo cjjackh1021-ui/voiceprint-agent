@@ -212,14 +212,17 @@ def _run_full_chain(
     ablation_epochs: int,
     max_utts_per_speaker: int,
     num_workers: int,
+    include_cnceleb2: bool = True,
 ) -> dict[str, Any]:
-    """Single continuous A100 session: download once -> Stage 1/2/3 -> Ablation -> Full Cloud Eval."""
+    """Single continuous GPU session: download once -> Stage 1/2/3 -> Ablation -> Full Cloud Eval."""
     t0 = time.time()
     drive_dir.mkdir(parents=True, exist_ok=True)
     summary: dict[str, Any] = {'started_at': time.strftime('%Y-%m-%dT%H:%M:%S'), 'stages': {}}
 
     print('[Full Chain] Step 1/6: Streaming OpenSLR training corpora to local NVMe...', flush=True)
-    paths = stream_download_openslr(data_root, include_cnceleb=True, include_aug=True)
+    paths = stream_download_openslr(
+        data_root, include_cnceleb=True, include_cnceleb2=include_cnceleb2, include_aug=True
+    )
 
     manifest_dir = drive_dir / 'manifests'
     if not (manifest_dir / 'train_manifest.jsonl').is_file():
@@ -550,6 +553,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument('--ablation-epochs', type=int, default=30)
     p.add_argument('--max-utts-per-speaker', type=int, default=60)
     p.add_argument('--num-workers', type=int, default=6)
+    p.add_argument('--skip-cnceleb2', action='store_true')
     args = p.parse_args(argv)
 
     if args.mode == 'smoke':
@@ -568,6 +572,7 @@ def main(argv: list[str] | None = None) -> None:
             ablation_epochs=args.ablation_epochs,
             max_utts_per_speaker=args.max_utts_per_speaker,
             num_workers=args.num_workers,
+            include_cnceleb2=not args.skip_cnceleb2,
         )
     print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
 
