@@ -40,7 +40,12 @@ def _run_smoke(drive_dir: Path) -> dict[str, Any]:
         flush=True,
     )
     subprocess.run(
-        [sys.executable, '-W', 'error', '-m', 'unittest', 'tests/test_mamba2_ssd.py', 'tests/test_vpnet_v2.py', '-v'],
+        [
+            sys.executable,
+            '-W', 'error',
+            '-W', 'ignore::DeprecationWarning:triton',
+            '-m', 'unittest', 'tests/test_mamba2_ssd.py', 'tests/test_vpnet_v2.py', '-v',
+        ],
         cwd=str(REPO_ROOT),
         check=True,
     )

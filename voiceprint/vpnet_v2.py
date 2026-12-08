@@ -585,28 +585,28 @@ class SubCenterAAMSoftmax(nn.Module):
     def forward(
         self, embedding: torch.Tensor, labels: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Compute angular margin strictly in fp32 to prevent BF16 acos instability
-        emb_f = F.normalize(embedding.float(), dim=-1)
-        w_f = F.normalize(self.weight.float(), dim=-1)
-        cosine_all = F.linear(emb_f, w_f)  # (B, n_spk * K)
-        cosine = cosine_all.view(-1, self.n_spk, self.sub_centers).max(dim=-1).values
+        # Disable autocast explicitly: F.linear inside BF16 autocast otherwise downcasts fp32 inputs!
+        with torch.amp.autocast(device_type=embedding.device.type, enabled=False):
+            emb_f = F.normalize(embedding.float(), dim=-1)
+            w_f = F.normalize(self.weight.float(), dim=-1)
+            cosine_all = F.linear(emb_f, w_f)  # (B, n_spk * K)
+            cosine = cosine_all.view(-1, self.n_spk, self.sub_centers).max(dim=-1).values
 
-        if self.margin <= 0.0:
-            return F.cross_entropy(self.scale * cosine, labels), cosine.detach()
+            if self.margin <= 0.0:
+                return F.cross_entropy(self.scale * cosine, labels), cosine.detach()
 
-        cosine_clamped = cosine.clamp(-1.0 + 1e-6, 1.0 - 1e-6)
-        idx = torch.arange(labels.size(0), device=labels.device)
-        target_cos = cosine_clamped[idx, labels]
-        theta = torch.acos(target_cos)
-        phi = torch.cos(theta + self.margin)
-        # Easy-margin monotonic fallback when theta + margin > pi
-        sin_m = math.sin(self.margin)
-        cos_m = math.cos(self.margin)
-        th = math.cos(math.pi - self.margin)
-        mm = sin_m * self.margin
-        phi = torch.where(target_cos > th, phi, target_cos - mm)
+            cosine_clamped = cosine.clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+            idx = torch.arange(labels.size(0), device=labels.device)
+            target_cos = cosine_clamped[idx, labels]
+            theta = torch.acos(target_cos)
+            phi = torch.cos(theta + self.margin)
+            # Easy-margin monotonic fallback when theta + margin > pi
+            sin_m = math.sin(self.margin)
+            th = math.cos(math.pi - self.margin)
+            mm = sin_m * self.margin
+            phi = torch.where(target_cos > th, phi, target_cos - mm)
 
-        logits = cosine_clamped.clone()
-        logits[idx, labels] = phi
-        loss = F.cross_entropy(self.scale * logits, labels)
-        return loss, cosine.detach()
+            logits = cosine_clamped.clone()
+            logits[idx, labels] = phi
+            loss = F.cross_entropy(self.scale * logits, labels)
+            return loss, cosine.detach()

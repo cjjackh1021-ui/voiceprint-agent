@@ -7,7 +7,11 @@ exact same ``state_dict`` parameter names and tensor shapes.
 """
 from __future__ import annotations
 
+import importlib.util
 import math
+import sys
+import types
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -18,14 +22,42 @@ _CAUSAL_CONV1D = None
 _MAMBA_PROBED = False
 
 
+def _import_triton_ssd_abiresilient():
+    """Import pure-Triton ``mamba_chunk_scan_combined`` even if Mamba-1 C++ ``.so`` has a PyTorch ABI mismatch."""
+    try:
+        from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
+        return mamba_chunk_scan_combined
+    except Exception:
+        pass
+    # Fallback: locate installed mamba_ssm package directory without running mamba_ssm/__init__.py
+    # (which eagerly imports Mamba-1's selective_scan_cuda C++ extension).
+    for base in sys.path:
+        if not base:
+            continue
+        pkg_root = Path(base) / 'mamba_ssm'
+        ssd_file = pkg_root / 'ops' / 'triton' / 'ssd_combined.py'
+        if ssd_file.is_file():
+            for mod_name, mod_dir in (
+                ('mamba_ssm', pkg_root),
+                ('mamba_ssm.ops', pkg_root / 'ops'),
+                ('mamba_ssm.ops.triton', pkg_root / 'ops' / 'triton'),
+            ):
+                if mod_name not in sys.modules:
+                    stub = types.ModuleType(mod_name)
+                    stub.__path__ = [str(mod_dir)]
+                    sys.modules[mod_name] = stub
+            from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
+            return mamba_chunk_scan_combined
+    return None
+
+
 def _probe_mamba_kernels() -> None:
     global _MAMBA_CHUNK_SCAN, _CAUSAL_CONV1D, _MAMBA_PROBED
     if _MAMBA_PROBED:
         return
     _MAMBA_PROBED = True
     try:
-        from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
-        _MAMBA_CHUNK_SCAN = mamba_chunk_scan_combined
+        _MAMBA_CHUNK_SCAN = _import_triton_ssd_abiresilient()
     except Exception:
         _MAMBA_CHUNK_SCAN = None
     try:
