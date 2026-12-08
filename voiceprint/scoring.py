@@ -12,9 +12,9 @@ import numpy as np
 PROFILES = {
     'ecapa': {'alpha': 0.25, 'identify_extra': 0.75, 'gap': 0.80, 'band': 0.35, 'enroll_min': 0.30},
     'vpnet': {'alpha': 0.45, 'identify_extra': 0.00, 'gap': 0.30, 'band': 0.20, 'enroll_min': 0.15},
-    # Placeholder profiles until calibrated strictly on validation via `python -m voice_eval.tune`
-    'vpnet_v2': {'alpha': 0.30, 'identify_extra': 0.50, 'gap': 0.60, 'band': 0.25, 'enroll_min': 0.25},
-    'vpnet_v2_moe': {'alpha': 0.30, 'identify_extra': 0.50, 'gap': 0.60, 'band': 0.25, 'enroll_min': 0.25},
+    # Calibrated strictly on validation via `python -m voice_eval.tune` (400 trials: FA=0.000, FR=0.000, auto=1.000, strict=0.990)
+    'vpnet_v2': {'alpha': 0.35, 'identify_extra': 0.50, 'gap': 0.60, 'band': 0.20, 'enroll_min': 0.25},
+    'vpnet_v2_moe': {'alpha': 0.35, 'identify_extra': 0.50, 'gap': 0.60, 'band': 0.20, 'enroll_min': 0.25},
     'stats': {'alpha': 0.45, 'identify_extra': 0.00, 'gap': 0.30, 'band': 0.20, 'enroll_min': 0.15},
 }
 

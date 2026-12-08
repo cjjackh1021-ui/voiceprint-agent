@@ -126,7 +126,8 @@ def _run_smoke(drive_dir: Path) -> dict[str, Any]:
 def _parse_best_tune_profile(tune_stdout: str) -> dict[str, float] | None:
     """Parse `voice_eval.tune` output and pick the best validation (alpha, band) with FA <= 0.02."""
     pattern = re.compile(
-        r'alpha\s+([0-9.]+)\s+band\s+([0-9.]+)\s+auto\s+([0-9.]+)\s+strict\s+([0-9.]+)\s+fa\s+([0-9.]+)'
+        r'alpha\s+([0-9.]+)\s+band\s+([0-9.]+)\s+auto\s+([0-9.]+)\s+strict\s+([0-9.]+)\s+fa\s+([0-9.]+)',
+        re.IGNORECASE,
     )
     rows = []
     for line in tune_stdout.splitlines():

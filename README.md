@@ -8,6 +8,13 @@
 
 ## 核心能力与架构
 
+0. **自研双语声纹大模型 `VPNet-v2` / `VPNet-v2-MoE`（`voiceprint/vpnet_v2.py`, `voiceprint/mamba2_ssd.py`）**
+   - 融合 **ReDimNet2** 2D↔1D 维度重塑骨干 + **ERes2NetV2 AFF** 多尺度融合 + **双向 Mamba-2 (SSD)** 全局时序混合器（CUDA Triton 加速核与纯 PyTorch 分块 SSD 共享同一 `state_dict`，零依赖本地 CPU 透明回退），并通过 **Sparse Upcycling** 演化出 `1 Shared + 6 Routed (Top-2)` 稀疏专家版 `VPNet-v2-MoE`（`31.11M` 总参 / `21.67M` 激活）。
+   - 全流程在双语语料（LibriSpeech 960h + CN-Celeb1 + MUSAN + RIRS_NOISES + 8 kHz G.711）从零自训，导出紧凑 `fp16` 权重（`vpnet_v2.pt` 37 MB / `vpnet_v2_moe.pt` 60 MB）：
+     - **中文 `CN-Celeb.E`（348.4 万测试对）**：`VPNet-v1 31.99%` → `ConvNeXt 消融 15.58%` → `ECAPA-TDNN 15.35%` → **`VPNet-v2 15.07%`** → **`VPNet-v2-MoE 14.63%`**。
+     - **英文 `locked` 七维盲测（1,185 例）**：`VPNet-v2` / `VPNet-v2-MoE` 双双达成 `verify_all EER = 0.000`、`minDCF = 0.000`、`8 kHz 信道 / RIR 混响 = 1.000`、`噪声 = 0.921 / 0.919`（全面领先 `VPNet-v1` 与 `ECAPA-TDNN`）。
+   - CLI / MCP / `voice_eval` 均原生支持 `--embedder vpnet_v2` 与 `--embedder vpnet_v2_moe`；详见完整评测报告 `reports/voice_eval/vpnet_v2_ablation_report.md`。
+
 1. **声纹 Agent 状态机（`agent/service.py`, `agent/cli.py`）**
    - 支持中文指令：`注册`（`录入`）、`验证`（`核对`）、`辨认`（`识别`）、`分离再辨认`、`撤销`/`确认撤销`（两步防误删）、`轮换密钥`、`漂移`、`质检`、`模拟` 与 `名单`。
    - **对称 ZT-Norm + 自助法置信区间决策**，严禁导出声纹明文或低细节模式下泄露分数/阈值；连续 5 次验证失败自动触发 10 分钟安全锁定期。

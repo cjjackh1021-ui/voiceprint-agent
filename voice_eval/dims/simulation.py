@@ -87,11 +87,14 @@ def evaluate_simulation(
         loop_dir = root / 'loop_check'
         loop_dir.mkdir(parents=True, exist_ok=True)
 
+        eval_audio_roots = [audio_dir, loop_dir]
+        if embedder.name != 'tone' and TEST_ROOT.is_dir():
+            eval_audio_roots.append(TEST_ROOT.resolve())
         agent = VoiceAgent(
             root / 'db',
             embedder,
             detail=True,
-            audio_roots=[audio_dir, loop_dir],
+            audio_roots=eval_audio_roots,
             spoof_detector=wm_detector,
             synthesizer=synthesizer,
             max_sim_attempts=max_attempts,
