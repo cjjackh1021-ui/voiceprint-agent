@@ -52,7 +52,7 @@ def evaluate(rows, cohort, profile, alpha, band):
 
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('--embedder', default='vpnet', choices=['stats', 'vpnet', 'ecapa'])
+    parser.add_argument('--embedder', default='vpnet', choices=['stats', 'vpnet', 'vpnet_v2', 'vpnet_v2_moe', 'ecapa'])
     parser.add_argument('--case-dir', default=None, type=Path)
     parser.add_argument('--train-root', default=None, type=Path)
     args = parser.parse_args(argv)

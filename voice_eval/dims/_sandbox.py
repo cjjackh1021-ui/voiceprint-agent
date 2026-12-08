@@ -1,6 +1,8 @@
 """Deterministic sandbox embedder, harmonic speaker synthesis, and hermetic cohort helpers."""
+import ctypes
 import functools
 import hashlib
+import sys
 from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -219,3 +221,41 @@ def deterministic_separator(src: str, dest_dir: Path) -> dict:
     p1 = generate_speaker_wav(dest_dir / 'det_spk1.wav', speaker_index=0, duration=2.0, phase=2.0, seed=11)
     p2 = generate_speaker_wav(dest_dir / 'det_spk2.wav', speaker_index=1, duration=2.0, phase=2.0, seed=12)
     return {'sample_rate': 8000, 'paths': [str(p1), str(p2)], 'checkpoint': 'deterministic'}
+
+
+_NON_WIN_KEY_PREFIX = b'SBXDPAPI1:'
+
+
+@contextmanager
+def ephemeral_sandbox_dpapi_if_needed():
+    """Allow standalone non-Windows voice_eval runs inside TemporaryDirectory without weakening security.py."""
+    import voiceprint.security as sec_mod
+    import voiceprint.store as store_mod
+
+    if sys.platform == 'win32' or hasattr(ctypes, 'windll'):
+        yield
+        return
+    if store_mod.dpapi_protect is not sec_mod.dpapi_protect:
+        # Already patched by test harness (e.g. patched_dpapi); honor caller patch.
+        yield
+        return
+
+    def _sbx_protect(data: bytes) -> bytes:
+        return _NON_WIN_KEY_PREFIX + bytes(data)
+
+    def _sbx_unprotect(blob: bytes) -> bytes:
+        if not blob.startswith(_NON_WIN_KEY_PREFIX):
+            raise ValueError('invalid sandbox DPAPI blob')
+        return blob[len(_NON_WIN_KEY_PREFIX):]
+
+    orig_sec_p, orig_sec_u = sec_mod.dpapi_protect, sec_mod.dpapi_unprotect
+    orig_st_p, orig_st_u = store_mod.dpapi_protect, store_mod.dpapi_unprotect
+    sec_mod.dpapi_protect = _sbx_protect
+    sec_mod.dpapi_unprotect = _sbx_unprotect
+    store_mod.dpapi_protect = _sbx_protect
+    store_mod.dpapi_unprotect = _sbx_unprotect
+    try:
+        yield
+    finally:
+        sec_mod.dpapi_protect, sec_mod.dpapi_unprotect = orig_sec_p, orig_sec_u
+        store_mod.dpapi_protect, store_mod.dpapi_unprotect = orig_st_p, orig_st_u

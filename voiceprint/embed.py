@@ -17,11 +17,14 @@ import torch
 from voiceprint.audio import file_digest, load_wav
 from voiceprint.features import SR, fbank_batch, mel_matrix
 from voiceprint.vpnet import VPNet
+from voiceprint.vpnet_v2 import VPNetV2
 
 CKPT_DIR = Path(__file__).resolve().parent / 'checkpoints'
 CKPT = CKPT_DIR / 'vpnet_posttrain.pt'
 if not CKPT.exists():
     CKPT = CKPT_DIR / 'vpnet.pt'
+VPNET_V2_CKPT = CKPT_DIR / 'vpnet_v2.pt'
+VPNET_V2_MOE_CKPT = CKPT_DIR / 'vpnet_v2_moe.pt'
 COHORT_DIR = Path(__file__).resolve().parent / 'cohorts'
 ECAPA_DIR = CKPT_DIR / 'ecapa'
 ECAPA_REPO = 'speechbrain/spkrec-ecapa-voxceleb'
@@ -152,6 +155,55 @@ class VPNetEmbedder(Embedder):
         return emb.squeeze(0).cpu().numpy()
 
 
+class VPNetV2Embedder(Embedder):
+    """Self-designed VPNet-v2 / VPNet-v2-MoE embedder loaded strictly via weights_only=True."""
+
+    name = 'vpnet_v2'
+    dim = 192
+
+    def __init__(self, checkpoint: Path | str = VPNET_V2_CKPT, *, name: str = 'vpnet_v2'):
+        super().__init__()
+        self.name = str(name)
+        ckpt_path = Path(checkpoint)
+        state = torch.load(ckpt_path, map_location='cpu', weights_only=True)
+        if state.get('arch') != 'vpnet_v2':
+            raise RuntimeError(f'unexpected VPNetV2 arch in {ckpt_path}: {state.get("arch")!r}')
+        cfg = dict(state.get('config') or {})
+        if cfg.get('emb') != 192 or cfg.get('n_mels') != 80:
+            raise RuntimeError(f'unexpected VPNetV2 config in {ckpt_path}: {cfg!r}')
+        self.net = VPNetV2(**cfg)
+        raw_sd = state['model']
+        # Always cast fp16/bf16 exported weights cleanly to fp32 so CPU & CUDA inference match identically.
+        cast_sd = {
+            k: (v.float() if torch.is_floating_point(v) else v)
+            for k, v in raw_sd.items()
+        }
+        self.net.load_state_dict(cast_sd, strict=True)
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.net.to(self.device).eval()
+        self.checkpoint = str(ckpt_path)
+        self.model_id = file_digest(str(ckpt_path))
+        self._mel = mel_matrix()
+
+    def _embed(self, path: str) -> np.ndarray:
+        wav = load_wav(path)
+        win = 5 * SR
+        if wav.shape[0] <= win:
+            # Never zero-pad short clips; matches variable-length LMFT and protects 1.0-1.5 s probes.
+            pieces = [wav]
+        else:
+            starts = [0, (wav.shape[0] - win) // 2, wav.shape[0] - win]
+            pieces = [wav[s:s + win] for s in starts]
+        vectors = [self._forward(piece) for piece in pieces]
+        return _normalize(np.mean(vectors, axis=0))
+
+    def _forward(self, wav: np.ndarray) -> np.ndarray:
+        with torch.inference_mode():
+            feat = fbank_batch(torch.from_numpy(wav).unsqueeze(0).to(self.device), self._mel)
+            emb = self.net(feat)
+        return emb.squeeze(0).float().cpu().numpy()
+
+
 def ecapa_files_present() -> bool:
     return all((ECAPA_DIR / name).exists() for name in ECAPA_SHA256)
 
@@ -220,6 +272,14 @@ def load_embedder(name: str) -> Embedder:
         if not CKPT.exists():
             raise FileNotFoundError(f'VPNet checkpoint missing: {CKPT}')
         return VPNetEmbedder(CKPT)
+    if name == 'vpnet_v2':
+        if not VPNET_V2_CKPT.exists():
+            raise FileNotFoundError(f'VPNet-v2 checkpoint missing: {VPNET_V2_CKPT}')
+        return VPNetV2Embedder(VPNET_V2_CKPT, name='vpnet_v2')
+    if name == 'vpnet_v2_moe':
+        if not VPNET_V2_MOE_CKPT.exists():
+            raise FileNotFoundError(f'VPNet-v2-MoE checkpoint missing: {VPNET_V2_MOE_CKPT}')
+        return VPNetV2Embedder(VPNET_V2_MOE_CKPT, name='vpnet_v2_moe')
     if name == 'ecapa':
         return EcapaEmbedder()
     raise ValueError(f'unknown embedder {name}')

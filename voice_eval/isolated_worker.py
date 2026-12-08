@@ -256,6 +256,10 @@ def _load_worker_embedder(name: str, checkpoint: str | None):
         from voiceprint.embed import VPNetEmbedder
 
         return VPNetEmbedder(checkpoint)
+    if name in ('vpnet_v2', 'vpnet_v2_moe') and checkpoint:
+        from voiceprint.embed import VPNetV2Embedder
+
+        return VPNetV2Embedder(checkpoint, name=name)
     from voiceprint.embed import load_embedder
 
     return load_embedder(name)
@@ -263,7 +267,7 @@ def _load_worker_embedder(name: str, checkpoint: str | None):
 
 def _worker_main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description='Isolated voiceprint embedder subprocess worker')
-    parser.add_argument('--embedder', required=True, choices=['stats', 'vpnet', 'ecapa', 'tone'])
+    parser.add_argument('--embedder', required=True, choices=['stats', 'vpnet', 'vpnet_v2', 'vpnet_v2_moe', 'ecapa', 'tone'])
     parser.add_argument('--checkpoint', default=None)
     args = parser.parse_args(argv)
 

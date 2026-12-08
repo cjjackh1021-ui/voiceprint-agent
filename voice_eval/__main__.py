@@ -29,7 +29,7 @@ def main(argv: list[str] | None = None):
     sub.add_parser('build')
 
     run = sub.add_parser('run')
-    run.add_argument('--embedder', required=True, choices=['stats', 'vpnet', 'ecapa'])
+    run.add_argument('--embedder', required=True, choices=['stats', 'vpnet', 'vpnet_v2', 'vpnet_v2_moe', 'ecapa'])
     run.add_argument('--split', default='validation', choices=['validation', 'locked', 'both'])
     run.add_argument('--no-cache', action='store_true')
     run.add_argument('--skip-mixture', action='store_true')
@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None):
     cmp.add_argument('--split', default=None, choices=['validation', 'locked'])
 
     sim = sub.add_parser('sim-bench')
-    sim.add_argument('--embedder', default='tone', choices=['tone', 'stats', 'vpnet', 'ecapa'])
+    sim.add_argument('--embedder', default='tone', choices=['tone', 'stats', 'vpnet', 'vpnet_v2', 'vpnet_v2_moe', 'ecapa'])
     sim.add_argument('--synthesizer', default='acoustic', choices=['acoustic', 'neural_subprocess'])
     sim.add_argument('--neural-cmd', default=None)
     sim.add_argument('--neural-timeout', type=float, default=120.0)

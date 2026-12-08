@@ -453,9 +453,10 @@ def run_split(
 ) -> Path:
     """Execute a split with caching, telemetry, offline audit, Warm RTF, and all 7 dimensions."""
     from contextlib import nullcontext
+    from voice_eval.dims._sandbox import ephemeral_sandbox_dpapi_if_needed
 
     ctx_offline = strict_offline_env() if offline_strict else nullcontext()
-    with ctx_offline:
+    with ctx_offline, ephemeral_sandbox_dpapi_if_needed():
         all_cases = load(split, case_dir=case_dir)
         ver = case_version(case_dir=case_dir)
         has_mixture = any(c['suite'] == 'robustness_mixture' for c in all_cases)

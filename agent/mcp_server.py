@@ -616,7 +616,7 @@ def build_default_server(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='Voiceprint Agent JSON-RPC 2.0 stdio MCP Server')
     parser.add_argument('--data-dir', required=True, type=Path)
-    parser.add_argument('--embedder', default='vpnet', choices=['stats', 'vpnet', 'ecapa'])
+    parser.add_argument('--embedder', default='vpnet', choices=['stats', 'vpnet', 'vpnet_v2', 'vpnet_v2_moe', 'ecapa'])
     parser.add_argument('--audio-roots', nargs='*', default=None)
     parser.add_argument('--detail', action='store_true')
     parser.add_argument('--no-spoof-guard', action='store_true')

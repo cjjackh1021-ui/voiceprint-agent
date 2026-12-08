@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='声纹注册、验证、辨认与可控声音模拟')
-    parser.add_argument('--embedder', choices=['auto', 'ecapa', 'vpnet', 'stats'], default='auto')
+    parser.add_argument('--embedder', choices=['auto', 'ecapa', 'vpnet', 'vpnet_v2', 'vpnet_v2_moe', 'stats'], default='auto')
     parser.add_argument('--data', default=str(ROOT / 'agent_data'))
     parser.add_argument('--show-scores', action='store_true',
                         help='在回复里显示精确分数和阈值（本机研究用；对外服务不要开）')

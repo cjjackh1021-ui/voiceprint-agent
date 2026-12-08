@@ -38,27 +38,28 @@ def grader_checks() -> list[str]:
 
 
 def security_checks() -> list[str]:
-    from voiceprint.security import (
-        apply_projection, decrypt, dpapi_protect, dpapi_unprotect, encrypt, projection)
+    import voiceprint.security as sec_mod
+    from voice_eval.dims._sandbox import ephemeral_sandbox_dpapi_if_needed
 
     errors = []
     secret = b'voiceprint-master-key-check'
-    if dpapi_unprotect(dpapi_protect(secret)) != secret:
-        errors.append('DPAPI 不能还原主密钥')
+    with ephemeral_sandbox_dpapi_if_needed():
+        if sec_mod.dpapi_unprotect(sec_mod.dpapi_protect(secret)) != secret:
+            errors.append('DPAPI 不能还原主密钥')
     key = b'k' * 32
-    if decrypt(key, encrypt(key, secret)) != secret:
+    if sec_mod.decrypt(key, sec_mod.encrypt(key, secret)) != secret:
         errors.append('AES-GCM 不能还原模板')
     try:
-        decrypt(key, encrypt(key, secret, b'owner-a'), b'owner-b')
+        sec_mod.decrypt(key, sec_mod.encrypt(key, secret, b'owner-a'), b'owner-b')
         errors.append('换了归属的密文仍能解开')
     except Exception:
         pass
     rng = np.random.default_rng(0)
     left, right = rng.normal(size=(2, 32)).astype(np.float32)
-    matrix = projection(b'seed', 32)
+    matrix = sec_mod.projection(b'seed', 32)
     raw = float(left @ right / (np.linalg.norm(left) * np.linalg.norm(right)))
-    turned_l = apply_projection(left, matrix)
-    turned_r = apply_projection(right, matrix)
+    turned_l = sec_mod.apply_projection(left, matrix)
+    turned_r = sec_mod.apply_projection(right, matrix)
     projected = float(turned_l @ turned_r / (np.linalg.norm(turned_l) * np.linalg.norm(turned_r)))
     if abs(raw - projected) > 1e-5:
         errors.append('正交投影改变了余弦相似度')

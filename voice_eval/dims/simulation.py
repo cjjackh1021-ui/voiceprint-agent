@@ -27,49 +27,13 @@ from voice_eval.dims._sandbox import (
     sandbox_cohort,
     sandbox_enroll,
 )
+from voice_eval.dims._sandbox import ephemeral_sandbox_dpapi_if_needed as _ephemeral_sandbox_dpapi_if_needed
 from voice_eval.dims.perf import current_rss_mb, percentile_stats
 from voiceprint.audio import MIN_SECONDS, list_flac
 from voiceprint.audio_quality import analyze_audio_quality
 from voiceprint.features import SR
 from voiceprint.spoof import DEFAULT_WATERMARK_PAYLOAD, SpreadSpectrumWatermarkDetector
 from voiceprint.synth import VoiceSynthesizer
-
-_NON_WIN_KEY_PREFIX = b'SBXDPAPI1:'
-
-
-@contextmanager
-def _ephemeral_sandbox_dpapi_if_needed():
-    """Allow standalone non-Windows sim-bench CLI runs inside TemporaryDirectory without weakening security.py."""
-    import voiceprint.security as sec_mod
-    import voiceprint.store as store_mod
-
-    if sys.platform == 'win32' or hasattr(ctypes, 'windll'):
-        yield
-        return
-    if store_mod.dpapi_protect is not sec_mod.dpapi_protect:
-        # Already patched by test harness (e.g. patched_dpapi); honor caller patch.
-        yield
-        return
-
-    def _sbx_protect(data: bytes) -> bytes:
-        return _NON_WIN_KEY_PREFIX + bytes(data)
-
-    def _sbx_unprotect(blob: bytes) -> bytes:
-        if not blob.startswith(_NON_WIN_KEY_PREFIX):
-            raise ValueError('invalid sandbox DPAPI blob')
-        return blob[len(_NON_WIN_KEY_PREFIX):]
-
-    orig_sec_p, orig_sec_u = sec_mod.dpapi_protect, sec_mod.dpapi_unprotect
-    orig_st_p, orig_st_u = store_mod.dpapi_protect, store_mod.dpapi_unprotect
-    sec_mod.dpapi_protect = _sbx_protect
-    sec_mod.dpapi_unprotect = _sbx_unprotect
-    store_mod.dpapi_protect = _sbx_protect
-    store_mod.dpapi_unprotect = _sbx_unprotect
-    try:
-        yield
-    finally:
-        sec_mod.dpapi_protect, sec_mod.dpapi_unprotect = orig_sec_p, orig_sec_u
-        store_mod.dpapi_protect, store_mod.dpapi_unprotect = orig_st_p, orig_st_u
 
 
 def _read_librispeech_transcript(audio_path: Path) -> str | None:
