@@ -14,6 +14,7 @@ import json
 import math
 import os
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -41,10 +42,17 @@ from voiceprint.vpnet_v2 import (
 
 
 def _save_atomic(payload: dict[str, Any], path: Path) -> None:
+    """Stage torch.save on local NVMe /tmp first, then atomically replace destination (avoids Drive FUSE stalls)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + '.tmp')
-    torch.save(payload, tmp)
-    os.replace(tmp, path)
+    tmp_dest = path.with_name(path.name + '.tmp')
+    with tempfile.NamedTemporaryFile(prefix='vpckpt_', suffix='.pt', delete=False) as tf:
+        local_tmp = Path(tf.name)
+    try:
+        torch.save(payload, local_tmp)
+        shutil.copy2(local_tmp, tmp_dest)
+        os.replace(tmp_dest, path)
+    finally:
+        local_tmp.unlink(missing_ok=True)
 
 
 def export_inference_checkpoint(
@@ -317,16 +325,49 @@ def train_stage(
     if saved_opt is not None:
         optimizer.load_state_dict(saved_opt)
 
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(1, epochs), eta_min=min_lr, last_epoch=start_epoch - 1
-    )
+    # Restore historical val_eer records on resume so elastic extension logic survives reconnects
+    eer_history: list[tuple[int, float]] = []
+    if resume and log_path.is_file():
+        for raw_line in log_path.read_text(encoding='utf-8').splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                rec = json.loads(raw_line)
+                if rec.get('val_eer') is not None:
+                    eer_history.append((int(rec['epoch']) + 1, float(rec['val_eer'])))
+            except Exception:
+                pass
+
+    # Smooth LR scheduling on resume/extension: avoid jumping LR upward when extending past prior T_max
+    if resume and start_epoch > 0 and epochs > start_epoch:
+        prev_epochs = int(saved.get('planned_epochs', start_epoch)) if latest_path.is_file() else start_epoch
+        if epochs > prev_epochs and start_epoch >= prev_epochs:
+            ext_lr = min(lr * 0.1, 1.5e-4)
+            for pg in optimizer.param_groups:
+                pg['lr'] = ext_lr
+                pg['initial_lr'] = ext_lr
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=max(1, epochs - start_epoch), eta_min=min_lr
+            )
+        else:
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=max(1, epochs), eta_min=min_lr, last_epoch=start_epoch - 1
+            )
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, epochs), eta_min=min_lr, last_epoch=start_epoch - 1
+        )
+
+    scaler = torch.amp.GradScaler('cuda', enabled=(use_amp and amp_dtype == torch.float16))
     mel = mel_matrix().to(device)
     collate_fn = make_variable_length_collate(short_crop_prob=eff_short_prob, seed=seed)
+
+    val_trials_path = manifest_dir / 'mini_val_trials.jsonl'
+    has_val_trials = val_every > 0 and val_trials_path.is_file() and bool(val_trials_path.read_text(encoding='utf-8').strip())
 
     is_moe = bool(net.config_dict().get('moe_stages'))
     t_session = time.time() if session_start_ts is None else session_start_ts
     last_metrics: dict[str, Any] = {}
-    eer_history: list[tuple[int, float]] = []
     completed_epochs = start_epoch
 
     for epoch in range(start_epoch, epochs):
@@ -349,7 +390,7 @@ def train_stage(
             num_workers=num_workers,
             pin_memory=(device.type == 'cuda'),
             collate_fn=collate_fn,
-            persistent_workers=(num_workers > 0),
+            persistent_workers=False,
         )
 
         net.train()
@@ -380,9 +421,11 @@ def train_stage(
                 if is_moe:
                     loss = loss + lb_weight * aux['lb_loss'] + z_weight * aux['z_loss']
 
-            loss.backward()
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(list(net.parameters()) + list(head.parameters()), 5.0)
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
 
             bs = int(labels.size(0))
             total_loss += float(loss.detach()) * bs
@@ -439,35 +482,40 @@ def train_stage(
             lf.write(json.dumps(metrics, ensure_ascii=False) + '\n')
         print(json.dumps(metrics, ensure_ascii=False), flush=True)
 
-        ckpt_payload = {
+        base_payload = {
             'arch': 'vpnet_v2',
             'stage': stage,
             'run_name': run_name,
             'epoch': epoch,
+            'planned_epochs': epochs,
             'config': net.config_dict(),
             'model': {k: v.detach().cpu() for k, v in net.state_dict().items()},
             'head': {k: v.detach().cpu() for k, v in head.state_dict().items()},
-            'optimizer': optimizer.state_dict(),
             'best_eer': best_eer,
             'best_loss': best_loss,
             'metrics': metrics,
         }
-        _save_atomic(ckpt_payload, latest_path)
+        latest_payload = {**base_payload, 'optimizer': optimizer.state_dict()}
+        _save_atomic(latest_payload, latest_path)
 
         improved = False
-        if val_eer is not None and val_eer < best_eer:
-            best_eer = val_eer
-            improved = True
-        elif val_eer is None and avg_loss < best_loss:
-            best_loss = avg_loss
-            improved = True
+        if has_val_trials:
+            # Never overwrite best.pt using stale training loss on non-validation epochs!
+            if val_eer is not None and val_eer < best_eer:
+                best_eer = val_eer
+                improved = True
+        else:
+            if avg_loss < best_loss:
+                best_loss = avg_loss
+                improved = True
+
         if improved or not best_path.exists():
-            ckpt_payload['best_eer'] = best_eer
-            ckpt_payload['best_loss'] = best_loss
-            _save_atomic(ckpt_payload, best_path)
+            # Strip ~300 MB optimizer state from best.pt (only latest.pt needs optimizer for resume)
+            best_payload = {**base_payload, 'best_eer': best_eer, 'best_loss': best_loss}
+            _save_atomic(best_payload, best_path)
 
     export_path: Path | None = None
-    if export_name:
+    if export_name and best_path.is_file():
         best_state = torch.load(best_path, map_location='cpu', weights_only=True)
         export_net = VPNetV2(**best_state['config'])
         export_net.load_state_dict(best_state['model'], strict=True)

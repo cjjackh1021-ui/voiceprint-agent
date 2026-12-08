@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -115,6 +116,77 @@ def _run_smoke(drive_dir: Path) -> dict[str, Any]:
         vec = emb.embed_file(str(sample))
         assert vec.shape == (192,) and np.all(np.isfinite(vec))
         return {'status': 'ok', 'dense_resume_epochs': r1_res['completed_epochs'], 'moe_export': r2['export_path']}
+
+
+def _parse_best_tune_profile(tune_stdout: str) -> dict[str, float] | None:
+    """Parse `voice_eval.tune` output and pick the best validation (alpha, band) with FA <= 0.02."""
+    pattern = re.compile(
+        r'alpha\s+([0-9.]+)\s+band\s+([0-9.]+)\s+auto\s+([0-9.]+)\s+strict\s+([0-9.]+)\s+fa\s+([0-9.]+)'
+    )
+    rows = []
+    for line in tune_stdout.splitlines():
+        m = pattern.search(line)
+        if m:
+            rows.append({
+                'alpha': float(m.group(1)),
+                'band': float(m.group(2)),
+                'auto': float(m.group(3)),
+                'strict': float(m.group(4)),
+                'fa': float(m.group(5)),
+            })
+    if not rows:
+        return None
+    feasible = [r for r in rows if r['fa'] <= 0.02] or rows
+    best = max(feasible, key=lambda r: (r['strict'], -r['fa'], r['auto']))
+    return best
+
+
+def _apply_calibrated_profiles_in_repo(calibrated: dict[str, dict[str, float]]) -> None:
+    """Update validation-calibrated alpha/band for vpnet_v2/moe in voiceprint/scoring.py before final eval."""
+    scoring_path = REPO_ROOT / 'voiceprint' / 'scoring.py'
+    text = scoring_path.read_text(encoding='utf-8')
+    for name, prof in calibrated.items():
+        pat = re.compile(rf"('{re.escape(name)}':\s*\{{[^}}]*?'alpha':\s*)[0-9.]+([^}}]*?'band':\s*)[0-9.]+")
+        text = pat.sub(rf"\g<1>{prof['alpha']:.2f}\g<2>{prof['band']:.2f}", text, count=1)
+    scoring_path.write_text(text, encoding='utf-8')
+
+
+def _run_isolated_ecapa_eval(cn_eval_root: Path, drive_dir: Path) -> dict[str, Any]:
+    """Install speechbrain in an isolated Colab venv (never touching main repo requirements) and run ECAPA eval."""
+    venv_dir = Path('/content/venv_ecapa')
+    py_bin = venv_dir / 'bin' / 'python'
+    if not py_bin.is_file():
+        subprocess.run([sys.executable, '-m', 'venv', '--system-site-packages', str(venv_dir)], check=True)
+        subprocess.run(
+            [str(py_bin), '-m', 'pip', 'install', '-q', 'speechbrain', 'huggingface_hub'],
+            check=True,
+        )
+    # Pre-fetch pinned ECAPA weights online BEFORE strict_offline_env() in voice_eval
+    subprocess.run(
+        [str(py_bin), '-c', 'from voiceprint.embed import load_embedder; load_embedder("ecapa")'],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    out: dict[str, Any] = {}
+    if cn_eval_root.is_dir():
+        ecapa_cn_json = drive_dir / 'exports' / 'cnceleb_ecapa.json'
+        subprocess.run(
+            [
+                str(py_bin), '-m', 'training.eval_cnceleb',
+                '--embedder', 'ecapa', '--eval-root', str(cn_eval_root), '--out', str(ecapa_cn_json),
+            ],
+            cwd=str(REPO_ROOT),
+            check=True,
+        )
+        out['cnceleb'] = json.loads(ecapa_cn_json.read_text(encoding='utf-8'))
+
+    subprocess.run(
+        [str(py_bin), '-m', 'voice_eval', 'run', '--embedder', 'ecapa', '--split', 'both', '--skip-mixture'],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    out['voice_eval_completed'] = True
+    return out
 
 
 def _elapsed_cu(t0: float, cu_per_hour: float) -> float:
@@ -338,20 +410,22 @@ def _run_full_chain(
     print('[Full Chain] Step 6/6: Post-Training Evaluation (CN-Celeb.E + LibriSpeech 7-dim gate)...', flush=True)
     ckpt_dest = REPO_ROOT / 'voiceprint' / 'checkpoints'
     ckpt_dest.mkdir(parents=True, exist_ok=True)
-    v2_export = Path(s3_dense['export_path'])
-    moe_export = Path(s3_moe['export_path'])
-    shutil.copy2(v2_export, ckpt_dest / 'vpnet_v2.pt')
-    shutil.copy2(moe_export, ckpt_dest / 'vpnet_v2_moe.pt')
+    v2_export = Path(s3_dense['export_path']) if s3_dense.get('export_path') else None
+    moe_export = Path(s3_moe['export_path']) if s3_moe.get('export_path') else None
+    if v2_export is not None and v2_export.is_file():
+        shutil.copy2(v2_export, ckpt_dest / 'vpnet_v2.pt')
+    if moe_export is not None and moe_export.is_file():
+        shutil.copy2(moe_export, ckpt_dest / 'vpnet_v2_moe.pt')
 
     # 6a. CN-Celeb.E benchmark
     cn_eval_root = paths['cnceleb_root'] / 'CN-Celeb_flac' / 'eval'
     cn_results: dict[str, Any] = {}
     if cn_eval_root.is_dir():
-        eval_targets = [
-            ('vpnet', load_embedder('vpnet')),
-            ('vpnet_v2', VPNetV2Embedder(v2_export, name='vpnet_v2')),
-            ('vpnet_v2_moe', VPNetV2Embedder(moe_export, name='vpnet_v2_moe')),
-        ]
+        eval_targets = [('vpnet', load_embedder('vpnet'))]
+        if v2_export is not None and v2_export.is_file():
+            eval_targets.append(('vpnet_v2', VPNetV2Embedder(v2_export, name='vpnet_v2')))
+        if moe_export is not None and moe_export.is_file():
+            eval_targets.append(('vpnet_v2_moe', VPNetV2Embedder(moe_export, name='vpnet_v2_moe')))
         if convnext_export is not None and convnext_export.is_file():
             eval_targets.append(('vpnet_v2_convnext', VPNetV2Embedder(convnext_export, name='vpnet_v2_convnext')))
         for tag, emb in eval_targets:
@@ -365,15 +439,20 @@ def _run_full_chain(
     stream_download_librispeech_test_clean(data_root)
     repo_libri = REPO_ROOT / 'data' / 'LibriSpeech'
     repo_libri.parent.mkdir(parents=True, exist_ok=True)
+    if repo_libri.is_symlink() and not repo_libri.exists():
+        repo_libri.unlink()
     if not repo_libri.exists():
         os.symlink(paths['libri_root'], repo_libri)
 
     subprocess.run([sys.executable, '-m', 'voice_eval', 'audit'], cwd=str(REPO_ROOT), check=True)
     subprocess.run([sys.executable, '-m', 'voice_eval', 'build'], cwd=str(REPO_ROOT), check=True)
 
-    # Validation-only ZT-Norm tuning logs
-    tune_out: dict[str, str] = {}
+    # Validation-only ZT-Norm calibration BEFORE running validation/locked suites
+    tune_out: dict[str, Any] = {}
+    calibrated_profiles: dict[str, dict[str, float]] = {}
     for emb_name in ('vpnet_v2', 'vpnet_v2_moe'):
+        if not (ckpt_dest / f'{emb_name}.pt').is_file():
+            continue
         p = subprocess.run(
             [sys.executable, '-m', 'voice_eval.tune', '--embedder', emb_name],
             cwd=str(REPO_ROOT),
@@ -381,22 +460,59 @@ def _run_full_chain(
             text=True,
             check=True,
         )
-        tune_out[emb_name] = p.stdout
+        best_prof = _parse_best_tune_profile(p.stdout)
+        tune_out[emb_name] = {'stdout': p.stdout, 'selected': best_prof}
+        if best_prof is not None:
+            calibrated_profiles[emb_name] = best_prof
+    if calibrated_profiles:
+        _apply_calibrated_profiles_in_repo(calibrated_profiles)
     (drive_dir / 'exports' / 'tune_validation.json').write_text(
         json.dumps(tune_out, ensure_ascii=False, indent=2), encoding='utf-8'
     )
 
-    # Run 7-dim voice_eval on validation + one-shot locked
-    for emb_name in ('vpnet', 'vpnet_v2', 'vpnet_v2_moe'):
-        subprocess.run(
-            [sys.executable, '-m', 'voice_eval', 'run', '--embedder', emb_name, '--split', 'both', '--skip-mixture'],
-            cwd=str(REPO_ROOT),
-            check=True,
-        )
-    for base, cand in (('vpnet', 'vpnet_v2'), ('vpnet', 'vpnet_v2_moe'), ('vpnet_v2', 'vpnet_v2_moe')):
+    # Run 7-dim voice_eval on validation first, then one-shot locked
+    active_embs = ['vpnet'] + [e for e in ('vpnet_v2', 'vpnet_v2_moe') if (ckpt_dest / f'{e}.pt').is_file()]
+    for sp in ('validation', 'locked'):
+        for emb_name in active_embs:
+            subprocess.run(
+                [sys.executable, '-m', 'voice_eval', 'run', '--embedder', emb_name, '--split', sp, '--skip-mixture'],
+                cwd=str(REPO_ROOT),
+                check=True,
+            )
+
+    # Isolated ECAPA-TDNN baseline comparison (in separate /content/venv_ecapa)
+    ecapa_ok = False
+    try:
+        ecapa_res = _run_isolated_ecapa_eval(cn_eval_root, drive_dir)
+        summary['ecapa_eval'] = ecapa_res
+        if 'cnceleb' in ecapa_res:
+            cn_results['ecapa'] = ecapa_res['cnceleb']
+            (drive_dir / 'exports' / 'cnceleb_eval.json').write_text(
+                json.dumps(cn_results, ensure_ascii=False, indent=2), encoding='utf-8'
+            )
+        ecapa_ok = True
+    except Exception as exc:
+        print(f'[WARN] Isolated ECAPA baseline eval failed: {exc}', flush=True)
+        summary['ecapa_eval_error'] = str(exc)
+
+    compare_pairs = [('vpnet', 'vpnet_v2'), ('vpnet', 'vpnet_v2_moe'), ('vpnet_v2', 'vpnet_v2_moe')]
+    if ecapa_ok:
+        compare_pairs.extend([('ecapa', 'vpnet_v2'), ('ecapa', 'vpnet_v2_moe')])
+    for base, cand in compare_pairs:
+        if base not in active_embs + (['ecapa'] if ecapa_ok else []) or cand not in active_embs:
+            continue
         for sp in ('validation', 'locked'):
             subprocess.run(
                 [sys.executable, '-m', 'voice_eval', 'compare', '--base', base, '--cand', cand, '--split', sp],
+                cwd=str(REPO_ROOT),
+                check=True,
+            )
+
+    # Simulation benchmark check on new embedders
+    for emb_name in ('vpnet_v2', 'vpnet_v2_moe'):
+        if (ckpt_dest / f'{emb_name}.pt').is_file():
+            subprocess.run(
+                [sys.executable, '-m', 'voice_eval', 'sim-bench', '--embedder', emb_name, '--synthesizer', 'acoustic'],
                 cwd=str(REPO_ROOT),
                 check=True,
             )

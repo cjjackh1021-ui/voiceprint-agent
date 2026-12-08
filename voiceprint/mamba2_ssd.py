@@ -150,7 +150,7 @@ class _RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         rms = torch.rsqrt(x.float().square().mean(dim=-1, keepdim=True) + self.eps)
-        return (x.float() * rms).to(x.dtype) * self.weight
+        return ((x.float() * rms) * self.weight.float()).to(x.dtype)
 
 
 class Mamba2Core(nn.Module):
@@ -205,8 +205,9 @@ class Mamba2Core(nn.Module):
         seqlen = xbc.size(1)
         xbc_t = xbc.transpose(1, 2).contiguous()
         if use_cuda_kernel and _CAUSAL_CONV1D is not None and self.d_conv in (2, 3, 4):
-            w = self.conv1d.weight.squeeze(1)
-            out = _CAUSAL_CONV1D(xbc_t, w, self.conv1d.bias, activation='silu')
+            w = self.conv1d.weight.squeeze(1).to(xbc_t.dtype)
+            b = self.conv1d.bias.to(xbc_t.dtype) if self.conv1d.bias is not None else None
+            out = _CAUSAL_CONV1D(xbc_t, w, b, activation='silu')
             return out.transpose(1, 2).contiguous()
         out = self.conv1d(xbc_t)[:, :, :seqlen]
         return F.silu(out).transpose(1, 2).contiguous()
@@ -235,7 +236,7 @@ class Mamba2Core(nn.Module):
         x_heads = x_ssm.view(batch, seqlen, self.nheads, self.headdim)
         B_grp = B_ssm.view(batch, seqlen, self.ngroups, self.d_state)
         C_grp = C_ssm.view(batch, seqlen, self.ngroups, self.d_state)
-        dt = F.softplus(dt_raw.float() + self.dt_bias.float()).to(x.dtype)
+        dt = F.softplus(dt_raw.float() + self.dt_bias.float()).to(x_heads.dtype)
         A = -torch.exp(self.A_log.float())
 
         if use_cuda and _MAMBA_CHUNK_SCAN is not None:

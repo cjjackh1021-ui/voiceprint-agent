@@ -83,20 +83,68 @@ def _scan_librispeech_train(libri_root: Path) -> dict[str, list[str]]:
     return dict(speakers)
 
 
+def _extract_cnceleb_eval_speakers(cn_base: Path) -> set[str]:
+    """Extract all CN-Celeb.E evaluation speaker IDs (e.g. id00800..id00999) to enforce zero leakage."""
+    eval_spks: set[str] = set()
+    lists_dir = cn_base / 'eval' / 'lists'
+    if lists_dir.is_dir():
+        for fname in ('enroll.lst', 'enroll.map', 'trials.lst'):
+            fpath = lists_dir / fname
+            if not fpath.is_file():
+                continue
+            for raw in fpath.read_text(encoding='utf-8').splitlines():
+                parts = raw.strip().split()
+                if not parts:
+                    continue
+                for tok in parts[:2]:
+                    stem = Path(tok).stem
+                    spk = stem.split('-')[0]
+                    if spk.startswith('id'):
+                        eval_spks.add(spk)
+    enroll_dir = cn_base / 'eval' / 'enroll'
+    if enroll_dir.is_dir():
+        for p in enroll_dir.iterdir():
+            if p.is_file():
+                spk = p.stem.split('-')[0]
+                if spk.startswith('id'):
+                    eval_spks.add(spk)
+    return eval_spks
+
+
+def _extract_cnceleb_dev_whitelist(cn_base: Path) -> set[str] | None:
+    """Read CN-Celeb_flac/dev/dev.lst whitelist of training speakers when present."""
+    dev_lst = cn_base / 'dev' / 'dev.lst'
+    if not dev_lst.is_file():
+        return None
+    allowed: set[str] = set()
+    for raw in dev_lst.read_text(encoding='utf-8').splitlines():
+        tok = raw.strip().split()[0] if raw.strip() else ''
+        if not tok:
+            continue
+        spk = tok.split('/')[0].split('-')[0]
+        allowed.add(spk)
+    return allowed or None
+
+
 def _scan_cnceleb_train(cnceleb_root: Path) -> dict[str, list[str]]:
     _assert_path_allowed(cnceleb_root)
-    candidate_dirs = [
-        cnceleb_root / 'CN-Celeb_flac' / 'data',
-        cnceleb_root / 'CN-Celeb2_flac' / 'data',
-        cnceleb_root / 'data',
+    candidate_bases = [
+        (cnceleb_root / 'CN-Celeb_flac', cnceleb_root / 'CN-Celeb_flac' / 'data'),
+        (cnceleb_root / 'CN-Celeb2_flac', cnceleb_root / 'CN-Celeb2_flac' / 'data'),
+        (cnceleb_root, cnceleb_root / 'data'),
     ]
-    data_dirs = [d for d in candidate_dirs if d.is_dir()]
-    if not data_dirs:
-        data_dirs = [cnceleb_root]
+    data_pairs = [(base, ddir) for base, ddir in candidate_bases if ddir.is_dir()]
+    if not data_pairs:
+        data_pairs = [(cnceleb_root, cnceleb_root)]
 
     speakers: dict[str, list[str]] = defaultdict(list)
-    for ddir in data_dirs:
+    all_eval_spks: set[str] = set()
+    for base, ddir in data_pairs:
         _assert_path_allowed(ddir)
+        eval_spks = _extract_cnceleb_eval_speakers(base)
+        all_eval_spks.update(eval_spks)
+        dev_whitelist = _extract_cnceleb_dev_whitelist(base)
+
         for root, dirs, files in os.walk(ddir):
             root_p = Path(root)
             if {p.lower() for p in root_p.parts} & FORBIDDEN_DIR_NAMES:
@@ -109,7 +157,16 @@ def _scan_cnceleb_train(cnceleb_root: Path) -> dict[str, list[str]]:
                 _assert_path_allowed(fpath)
                 rel = fpath.relative_to(ddir)
                 spk_id = rel.parts[0] if len(rel.parts) >= 2 else fpath.stem.split('-')[0]
+                if spk_id in eval_spks:
+                    continue
+                if dev_whitelist is not None and spk_id not in dev_whitelist:
+                    continue
                 speakers[f'cn:{spk_id}'].append(str(fpath))
+
+    # Hard post-scan assertion: zero eval speaker leakage possible
+    leaked = [f'cn:{s}' for s in all_eval_spks if f'cn:{s}' in speakers]
+    if leaked:
+        raise ValueError(f'CN-Celeb eval speakers leaked into training set: {leaked[:5]}')
     return dict(speakers)
 
 
@@ -229,15 +286,27 @@ def build_bilingual_manifests(
     }
 
 
-def _stream_tar_gz(urls: tuple[str, ...] | str, dest: Path, marker: Path) -> None:
+def _stream_tar_gz(urls: tuple[str, ...] | str, dest: Path, marker: Path, retries: int = 3) -> None:
     if marker.exists():
         return
     dest.mkdir(parents=True, exist_ok=True)
     url_list = (urls,) if isinstance(urls, str) else tuple(urls)
-    curl_chain = ' && '.join(f'curl -fSL --retry 5 --retry-delay 5 "{u}"' for u in url_list)
+    # Never pass --retry inside a piped curl (partial output + retry corrupts the tar/gzip stream).
+    # Retry the entire pipeline cleanly from byte 0 on transient network failures instead.
+    curl_chain = ' && '.join(f'curl -fSL --connect-timeout 30 "{u}"' for u in url_list)
     cmd = f'({curl_chain}) | tar -xz -C "{dest}"'
-    subprocess.run(['bash', '-o', 'pipefail', '-c', cmd], check=True)
-    marker.write_text('ok\n', encoding='utf-8')
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            subprocess.run(['bash', '-o', 'pipefail', '-c', cmd], check=True)
+            marker.write_text('ok\n', encoding='utf-8')
+            return
+        except subprocess.CalledProcessError as exc:
+            last_err = exc
+            if attempt < retries:
+                print(f'[download] attempt {attempt}/{retries} failed for {marker.name}, retrying...', flush=True)
+    assert last_err is not None
+    raise last_err
 
 
 def stream_download_openslr(
@@ -373,6 +442,30 @@ def _load_mono_16k(path: str) -> np.ndarray:
     return np.ascontiguousarray(wav, dtype=np.float32)
 
 
+def _load_random_segment_16k(path: str, target_n: int, rng: random.Random) -> np.ndarray:
+    """Read only a random local window from potentially long audio (e.g. 10-min MUSAN files)."""
+    try:
+        info = sf.info(path)
+        sr = int(info.samplerate)
+        total_frames = int(info.frames)
+        if sr <= 0 or total_frames <= 0:
+            return _crop_or_repeat(_load_mono_16k(path), target_n, rng)
+        need_frames = int(math.ceil(target_n * (sr / SR))) + 16
+        if total_frames > need_frames:
+            start = rng.randrange(0, total_frames - need_frames + 1)
+            wav, _ = sf.read(path, start=start, frames=need_frames, dtype='float32', always_2d=False)
+        else:
+            wav, _ = sf.read(path, dtype='float32', always_2d=False)
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        if sr != SR:
+            g = math.gcd(sr, SR)
+            wav = spsig.resample_poly(wav, SR // g, sr // g).astype(np.float32)
+        return _crop_or_repeat(np.ascontiguousarray(wav, dtype=np.float32), target_n, rng)
+    except Exception:
+        return _crop_or_repeat(_load_mono_16k(path), target_n, rng)
+
+
 def _crop_or_repeat(wav: np.ndarray, target_n: int, rng: random.Random) -> np.ndarray:
     n = wav.shape[0]
     if n == 0:
@@ -488,14 +581,14 @@ class BilingualSpeakerDataset(Dataset):
         cat = rng.choice(avail)
         files = self.musan_files[cat]
         if cat == 'speech':
-            # Babble: sum 3-5 interfering speakers
+            # Babble: sum 3-5 interfering speakers via fast local segment reads (never full-file decode)
             k = rng.randint(3, min(5, len(files)))
             babble = np.zeros_like(wav)
             for p in rng.sample(files, k):
-                babble += _crop_or_repeat(_load_mono_16k(p), wav.shape[0], rng)
+                babble += _load_random_segment_16k(p, wav.shape[0], rng)
             return _mix_snr(wav, babble, rng.uniform(5.0, 15.0))
         snr = rng.uniform(0.0, 15.0) if cat == 'noise' else rng.uniform(5.0, 15.0)
-        noise = _crop_or_repeat(_load_mono_16k(rng.choice(files)), wav.shape[0], rng)
+        noise = _load_random_segment_16k(rng.choice(files), wav.shape[0], rng)
         return _mix_snr(wav, noise, snr)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, int]:
@@ -537,27 +630,51 @@ class BilingualSpeakerDataset(Dataset):
         return torch.from_numpy(np.ascontiguousarray(clip, dtype=np.float32)), label
 
 
+class VariableLengthCollate:
+    """Top-level picklable collate functor for batch-level short-window cropping without zero-padding."""
+
+    def __init__(
+        self,
+        *,
+        short_crop_prob: float = 0.2,
+        min_short_s: float = 1.2,
+        max_short_s: float = 2.0,
+        seed: int = 0,
+    ):
+        self.short_crop_prob = float(short_crop_prob)
+        self.min_short_s = float(min_short_s)
+        self.max_short_s = float(max_short_s)
+        self.seed = int(seed)
+        self._call_count = 0
+
+    def __call__(self, batch: list[tuple[torch.Tensor, int]]) -> tuple[torch.Tensor, torch.Tensor]:
+        self._call_count += 1
+        wavs = torch.stack([b[0] for b in batch], dim=0)
+        labels = torch.tensor([b[1] for b in batch], dtype=torch.long)
+        if self.short_crop_prob > 0.0:
+            rng = random.Random(self.seed + 104729 * self._call_count + os.getpid())
+            if rng.random() < self.short_crop_prob:
+                max_n = wavs.size(1)
+                lo = min(int(round(self.min_short_s * SR)), max_n)
+                hi = min(int(round(self.max_short_s * SR)), max_n)
+                if hi > lo:
+                    crop_n = rng.randint(lo, hi)
+                    start = rng.randrange(0, max_n - crop_n + 1)
+                    wavs = wavs[:, start:start + crop_n].contiguous()
+        return wavs, labels
+
+
 def make_variable_length_collate(
     *,
     short_crop_prob: float = 0.2,
     min_short_s: float = 1.2,
     max_short_s: float = 2.0,
     seed: int = 0,
-):
-    """Collate function that applies batch-level short-window cropping without zero-padding."""
-    rng = random.Random(seed)
-
-    def _collate(batch: list[tuple[torch.Tensor, int]]) -> tuple[torch.Tensor, torch.Tensor]:
-        wavs = torch.stack([b[0] for b in batch], dim=0)
-        labels = torch.tensor([b[1] for b in batch], dtype=torch.long)
-        if short_crop_prob > 0.0 and rng.random() < short_crop_prob:
-            max_n = wavs.size(1)
-            lo = min(int(round(min_short_s * SR)), max_n)
-            hi = min(int(round(max_short_s * SR)), max_n)
-            if hi > lo:
-                crop_n = rng.randint(lo, hi)
-                start = rng.randrange(0, max_n - crop_n + 1)
-                wavs = wavs[:, start:start + crop_n].contiguous()
-        return wavs, labels
-
-    return _collate
+) -> VariableLengthCollate:
+    """Factory returning a picklable VariableLengthCollate instance."""
+    return VariableLengthCollate(
+        short_crop_prob=short_crop_prob,
+        min_short_s=min_short_s,
+        max_short_s=max_short_s,
+        seed=seed,
+    )

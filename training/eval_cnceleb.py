@@ -13,14 +13,19 @@ from voiceprint.embed import VPNetV2Embedder, _normalize, load_embedder
 
 
 def _resolve_audio(eval_root: Path, rel_path: str) -> Path:
-    """Resolve CN-Celeb list paths transparently across .wav and .flac distributions."""
-    cand = eval_root / rel_path
-    if cand.is_file():
-        return cand
-    for alt_ext in ('.flac', '.wav'):
-        alt = cand.with_suffix(alt_ext)
-        if alt.is_file():
-            return alt
+    """Resolve CN-Celeb list paths transparently across .wav/.flac and enroll/data layouts."""
+    candidates = [
+        eval_root / rel_path,
+        eval_root / 'enroll' / rel_path,
+        eval_root.parent / 'data' / rel_path,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+        for alt_ext in ('.flac', '.wav'):
+            alt = cand.with_suffix(alt_ext)
+            if alt.is_file():
+                return alt
     raise FileNotFoundError(f'CN-Celeb eval audio not found for {rel_path!r} under {eval_root}')
 
 
@@ -59,7 +64,13 @@ def evaluate_cnceleb_trials(
 ) -> dict[str, Any]:
     """Evaluate speaker verification EER and normalized minDCF on CN-Celeb.E trials."""
     eval_root = Path(eval_root)
-    emap_path = enroll_map_path or (eval_root / 'lists' / 'enroll.map')
+    if enroll_map_path is not None:
+        emap_path = enroll_map_path
+    elif (eval_root / 'lists' / 'enroll.lst').is_file():
+        # OpenSLR 82 cn-celeb_v2.tar.gz standard enrollment list (`id00800-enroll enroll/id00800-enroll.flac`)
+        emap_path = eval_root / 'lists' / 'enroll.lst'
+    else:
+        emap_path = eval_root / 'lists' / 'enroll.map'
     t_path = trials_path or (eval_root / 'lists' / 'trials.lst')
 
     enroll_map = _parse_enroll_map(emap_path)
