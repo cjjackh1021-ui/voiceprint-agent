@@ -286,14 +286,71 @@ def build_bilingual_manifests(
     }
 
 
+def _mirror_urls(url: str) -> list[str]:
+    """Return dual OpenSLR mirrors (EU ELDA + US primary) for multi-source aria2c acceleration."""
+    mirrors = [url]
+    if 'www.openslr.org/' in url:
+        mirrors.insert(0, url.replace('www.openslr.org/', 'openslr.elda.org/'))
+    return mirrors
+
+
+def _aria2_available() -> bool:
+    return subprocess.run(['which', 'aria2c'], capture_output=True).returncode == 0
+
+
+def _aria2_download(url: str, out_dir: Path, out_name: str, retries: int = 3) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / out_name
+    mirrors = _mirror_urls(url)
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            subprocess.run(
+                [
+                    'aria2c', '-x', '16', '-s', '16', '-k', '4M',
+                    '--continue=true', '--allow-overwrite=true',
+                    '--console-log-level=warn', '--summary-interval=60',
+                    '-d', str(out_dir), '-o', out_name,
+                    *mirrors,
+                ],
+                check=True,
+            )
+            return target
+        except subprocess.CalledProcessError as exc:
+            last_err = exc
+            if attempt < retries:
+                print(f'[download] aria2c attempt {attempt}/{retries} failed for {out_name}, retrying...', flush=True)
+    assert last_err is not None
+    raise last_err
+
+
 def _stream_tar_gz(urls: tuple[str, ...] | str, dest: Path, marker: Path, retries: int = 3) -> None:
     if marker.exists():
         return
     dest.mkdir(parents=True, exist_ok=True)
     url_list = (urls,) if isinstance(urls, str) else tuple(urls)
-    # Never pass --retry inside a piped curl (partial output + retry corrupts the tar/gzip stream).
-    # Retry the entire pipeline cleanly from byte 0 on transient network failures instead.
-    curl_chain = ' && '.join(f'curl -fSL --connect-timeout 30 "{u}"' for u in url_list)
+
+    # Prefer multi-mirror aria2c (-x16 -s16, ~5-10x faster than single-stream curl) + immediate archive cleanup
+    if _aria2_available():
+        tmp_dl = dest / '.tmp_dl'
+        downloaded: list[Path] = []
+        try:
+            for idx, u in enumerate(url_list):
+                fname = f'{marker.stem}_part{idx}_{Path(u).name}'
+                downloaded.append(_aria2_download(u, tmp_dl, fname, retries=retries))
+            if len(downloaded) == 1:
+                subprocess.run(['tar', '-xzf', str(downloaded[0]), '-C', str(dest)], check=True)
+            else:
+                parts = ' '.join(f'"{p}"' for p in downloaded)
+                subprocess.run(['bash', '-o', 'pipefail', '-c', f'cat {parts} | tar -xz -C "{dest}"'], check=True)
+            marker.write_text('ok\n', encoding='utf-8')
+            return
+        finally:
+            for p in downloaded:
+                p.unlink(missing_ok=True)
+
+    # Fallback: pure streaming curl | tar (zero retained archive)
+    curl_chain = ' && '.join(f'curl -fSL --connect-timeout 30 "{_mirror_urls(u)[0]}"' for u in url_list)
     cmd = f'({curl_chain}) | tar -xz -C "{dest}"'
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
@@ -316,21 +373,22 @@ def stream_download_openslr(
     include_aug: bool = True,
     libri_splits: tuple[str, ...] = ('train-clean-100', 'train-clean-360', 'train-other-500'),
 ) -> dict[str, Path]:
-    """Stream-download OpenSLR corpora directly into ``data_root`` with zero retained tarballs."""
+    """Download & extract OpenSLR corpora into ``data_root`` in largest-first order to minimize peak disk."""
     root = Path(data_root)
     root.mkdir(parents=True, exist_ok=True)
     markers = root / '.markers'
     markers.mkdir(exist_ok=True)
 
+    cn_root = root / 'cnceleb'
+    if include_cnceleb:
+        # Extract largest split (CN-Celeb2 ~65GB) FIRST while SSD is emptiest, then delete archives immediately
+        _stream_tar_gz(OPENSLR_URLS['cn-celeb2_parts'], cn_root, markers / 'cn-celeb2.done')
+        _stream_tar_gz(OPENSLR_URLS['cn-celeb1'], cn_root, markers / 'cn-celeb1.done')
+
     for split in libri_splits:
         if split not in ('train-clean-100', 'train-clean-360', 'train-other-500'):
             raise ValueError(f'Refusing to download non-training LibriSpeech split here: {split}')
         _stream_tar_gz(OPENSLR_URLS[split], root, markers / f'{split}.done')
-
-    cn_root = root / 'cnceleb'
-    if include_cnceleb:
-        _stream_tar_gz(OPENSLR_URLS['cn-celeb1'], cn_root, markers / 'cn-celeb1.done')
-        _stream_tar_gz(OPENSLR_URLS['cn-celeb2_parts'], cn_root, markers / 'cn-celeb2.done')
 
     musan_root = root / 'musan'
     rirs_root = root / 'RIRS_NOISES'
@@ -338,11 +396,14 @@ def stream_download_openslr(
         _stream_tar_gz(OPENSLR_URLS['musan'], root, markers / 'musan.done')
         rirs_marker = markers / 'rirs_noises.done'
         if not rirs_marker.exists():
-            zip_path = root / 'rirs_noises.zip'
-            subprocess.run(
-                ['curl', '-fSL', '--retry', '5', '--retry-delay', '5', '-o', str(zip_path), OPENSLR_URLS['rirs_noises']],
-                check=True,
-            )
+            if _aria2_available():
+                zip_path = _aria2_download(OPENSLR_URLS['rirs_noises'], root, 'rirs_noises.zip')
+            else:
+                zip_path = root / 'rirs_noises.zip'
+                subprocess.run(
+                    ['curl', '-fSL', '--retry', '5', '--retry-delay', '5', '-o', str(zip_path), _mirror_urls(OPENSLR_URLS['rirs_noises'])[0]],
+                    check=True,
+                )
             subprocess.run(['unzip', '-q', '-o', str(zip_path), '-d', str(root)], check=True)
             zip_path.unlink(missing_ok=True)
             rirs_marker.write_text('ok\n', encoding='utf-8')
