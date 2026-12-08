@@ -200,8 +200,9 @@ def train_stage(
     batch_size: int = 256,
     seconds: float = 3.0,
     max_utts_per_speaker: int = 60,
-    lr: float = 1.5e-3,
+    lr: float = 6e-4,
     min_lr: float = 1e-5,
+    warmup_epochs: int = 2,
     weight_decay: float = 1e-2,
     margin_end: float = 0.20,
     sub_centers: int = 3,
@@ -338,17 +339,19 @@ def train_stage(
             except Exception:
                 pass
 
-    # Smooth LR scheduling on resume/extension: avoid jumping LR upward when extending past prior T_max
+    # Smooth LR scheduling with linear warmup (prevents early SwiGLU/Mamba2 activation explosion)
+    eff_warmup = warmup_epochs if stage == 'dense' else 0
     if resume and start_epoch > 0 and epochs > start_epoch:
         prev_epochs = int(saved.get('planned_epochs', start_epoch)) if latest_path.is_file() else start_epoch
         if epochs > prev_epochs and start_epoch >= prev_epochs:
-            ext_lr = min(lr * 0.1, 1.5e-4)
+            ext_lr = min(lr * 0.2, 1.2e-4)
             for pg in optimizer.param_groups:
                 pg['lr'] = ext_lr
                 pg['initial_lr'] = ext_lr
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
                 optimizer, T_max=max(1, epochs - start_epoch), eta_min=min_lr
             )
+            eff_warmup = 0
         else:
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
                 optimizer, T_max=max(1, epochs), eta_min=min_lr, last_epoch=start_epoch - 1
@@ -357,6 +360,7 @@ def train_stage(
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer, T_max=max(1, epochs), eta_min=min_lr, last_epoch=start_epoch - 1
         )
+    base_lrs = [pg['lr'] for pg in optimizer.param_groups]
 
     scaler = torch.amp.GradScaler('cuda', enabled=(use_amp and amp_dtype == torch.float16))
     mel = mel_matrix().to(device)
@@ -406,7 +410,14 @@ def train_stage(
         frac_steps = 0
         ep_t0 = time.time()
 
-        for wav, labels in loader:
+        n_batches = max(1, len(loader))
+        for step_idx, (wav, labels) in enumerate(loader):
+            if eff_warmup > 0 and epoch < eff_warmup:
+                total_warm = max(1, eff_warmup * n_batches)
+                cur_step = epoch * n_batches + step_idx + 1
+                scale_lr = max(0.02, min(1.0, cur_step / total_warm))
+                for pg, blr in zip(optimizer.param_groups, base_lrs):
+                    pg['lr'] = blr * scale_lr
             wav = wav.to(device, non_blocking=True)
             labels = labels.to(device, non_blocking=True)
             feat = fbank_batch(wav, mel)
@@ -439,7 +450,8 @@ def train_stage(
                 frac_acc = f_cpu if frac_acc is None else (frac_acc + f_cpu)
                 frac_steps += 1
 
-        scheduler.step()
+        if eff_warmup <= 0 or epoch >= eff_warmup:
+            scheduler.step()
         completed_epochs = epoch + 1
         avg_loss = total_loss / max(seen, 1)
         avg_aam = total_aam / max(seen, 1)

@@ -60,7 +60,7 @@ class AFF2D(nn.Module):
     def forward(self, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
         fused = x + residual
         w = torch.sigmoid(self.local_att(fused) + self.global_att(fused))
-        return 2.0 * (w * x + (1.0 - w) * residual)
+        return w * x + (1.0 - w) * residual
 
 
 class Res2AFF2DBlock(nn.Module):
@@ -298,6 +298,9 @@ class ReDimStage(nn.Module):
 
         self.to_2d = nn.Conv1d(d_model, flat_dim, kernel_size=1, bias=False)
         self.gamma_2d = nn.Parameter(torch.full((1, out_c2d, 1, 1), 1e-2))
+        self.ls_mixer = nn.Parameter(torch.full((1, 1, d_model), 0.1))
+        self.ls_ffn = nn.Parameter(torch.full((1, 1, d_model), 0.1))
+        self.norm_out = nn.LayerNorm(d_model)
 
     def forward(
         self, x2d: torch.Tensor
@@ -309,15 +312,16 @@ class ReDimStage(nn.Module):
         if self.pool_stride > 1:
             x1d = F.avg_pool1d(x1d, kernel_size=self.pool_stride, stride=self.pool_stride, ceil_mode=True)
         h = self.norm_in1d(x1d.transpose(1, 2))  # (B, T_s, D)
-        h = h + self.mixer(self.norm_mixer(h))
+        h = h + self.ls_mixer * self.mixer(self.norm_mixer(h))
 
         aux: dict[str, torch.Tensor] | None = None
         if self.use_moe:
             ffn_out, aux = self.ffn(self.norm_ffn(h))
-            h = h + ffn_out
+            h = h + self.ls_ffn * ffn_out
         else:
-            h = h + self.ffn(self.norm_ffn(h))
+            h = h + self.ls_ffn * self.ffn(self.norm_ffn(h))
 
+        h = self.norm_out(h)
         h_ct = h.transpose(1, 2)  # (B, D, T_s)
         fb = self.to_2d(h_ct)
         if fb.size(-1) != seqlen:
@@ -431,7 +435,8 @@ class VPNetV2(nn.Module):
         self.pool = ChannelAttentiveStatsPool(d_model, attn_dim=128)
         self.head_bn1 = nn.BatchNorm1d(d_model * 2)
         self.head_fc = nn.Linear(d_model * 2, emb, bias=False)
-        self.head_bn2 = nn.BatchNorm1d(emb)
+        # Non-affine BN centers embeddings to zero-mean/unit-var per dim without a learnable collapse bias
+        self.head_bn2 = nn.BatchNorm1d(emb, affine=False)
 
     def config_dict(self) -> dict[str, Any]:
         return copy.deepcopy(self._config)
