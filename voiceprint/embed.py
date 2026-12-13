@@ -185,6 +185,40 @@ class VPNetV2Embedder(Embedder):
         self.model_id = file_digest(str(ckpt_path))
         self._mel = mel_matrix()
 
+    def embed_pcm(self, wav_16k: np.ndarray) -> np.ndarray:
+        """16 kHz mono float or signed PCM16. Match load_wav without file caching."""
+        return self.embed_pcm_batch([wav_16k])[0]
+
+    def embed_pcm_batch(self, waves) -> np.ndarray:
+        """Group equal-length crops so shorter probes never receive zero padding."""
+        groups: dict[int, list[tuple[int, np.ndarray]]] = {}
+        vectors: list[list[np.ndarray]] = []
+        win = 5 * SR
+        for i, wave in enumerate(waves):
+            wav = np.asarray(wave)
+            if wav.ndim != 1 or not wav.size or not np.isfinite(wav).all():
+                raise ValueError('Expected finite nonempty mono PCM')
+            scale = 32768.0 if wav.dtype == np.int16 else 1.0
+            wav = wav[:30 * SR].astype(np.float32) / scale
+            if len(wav) < SR:
+                wav = np.resize(wav, SR)
+            vectors.append([])
+            extra = len(wav) - win
+            for start in ([0, extra // 2, extra] if extra > 0 else [0]):
+                piece = wav[start:start + win]
+                groups.setdefault(len(piece), []).append((i, piece))
+        with torch.inference_mode():
+            for group in groups.values():
+                for start in range(0, len(group), 8):
+                    batch = group[start:start + 8]
+                    pcm = torch.from_numpy(np.stack([x for _, x in batch])).to(self.device)
+                    result = self.net(fbank_batch(pcm, self._mel)).float().cpu().numpy()
+                    for (i, _), vector in zip(batch, result):
+                        vectors[i].append(vector)
+        if not vectors:
+            return np.empty((0, self.dim), dtype=np.float32)
+        return _normalize(np.stack([np.mean(parts, axis=0) for parts in vectors]))
+
     def _embed(self, path: str) -> np.ndarray:
         wav = load_wav(path)
         win = 5 * SR

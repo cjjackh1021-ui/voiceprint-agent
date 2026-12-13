@@ -73,6 +73,33 @@ def analyze_audio_quality(
         analyzed = float(read) / float(source.samplerate)
         step = float(window) / float(source.samplerate)
 
+    return _quality_report(levels, clips, invalids, duration, analyzed, step, max_warnings)
+
+
+def analyze_pcm_quality(
+    wav_16k: np.ndarray, *, max_seconds: float = 1800.0, max_warnings: int = 100,
+) -> AudioQualityReport:
+    """Analyze mono float or signed PCM16 directly, including a partial last frame."""
+    wav = np.asarray(wav_16k)
+    if wav.ndim != 1:
+        raise ValueError('Expected mono PCM')
+    duration = len(wav) / 16000
+    limit = int(max(0.0, min(float(max_seconds), 7200.0)) * 16000)
+    scale = 32768.0 if wav.dtype == np.int16 else 1.0
+    wav = wav[:limit].astype(np.float32) / scale
+    levels, clips, invalids = [], [], []
+    for start in range(0, len(wav), 1600):
+        data = wav[start:start + 1600]
+        finite = np.isfinite(data)
+        invalids.append(not bool(finite.all()))
+        clean = np.where(finite, data, 0.0).astype(np.float64)
+        clips.append(bool(np.count_nonzero(np.abs(clean) >= _CLIP_THRESHOLD) >= _CLIP_MIN_SAMPLES))
+        rms = float(np.sqrt(np.mean(clean * clean)))
+        levels.append(float(20.0 * np.log10(max(rms, 1e-12))))
+    return _quality_report(levels, clips, invalids, duration, len(wav) / 16000, 0.1, max_warnings)
+
+
+def _quality_report(levels, clips, invalids, duration, analyzed, step, max_warnings):
     truncated = analyzed + 1e-9 < duration
     if not levels:
         return AudioQualityReport(

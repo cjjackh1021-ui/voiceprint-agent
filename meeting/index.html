@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会议记录 · 本机</title><link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header><strong>听录 <small>本地会议记录</small></strong><span id="connection">正在连接</span></header>
+<main>
+<aside>
+<h2>会议设置</h2>
+<label>输入设备<select id="device"><option value="demo">合成演示 · 无需麦克风</option></select></label>
+<meter id="level" min="0" max="1" value="0"></meter>
+<label>术语表 · TXT / JSON<input id="terms" type="file" accept=".txt,.json"></label>
+<small>每行一个术语或“别名=标准写法”。演示仅识别预设合成信号。</small>
+<label class="consent"><input type="checkbox" id="consent">参会者已同意本机采集、转写和片段暂存</label>
+<button id="start" class="primary" disabled>开始会议</button>
+<button id="stop" hidden>停止会议</button>
+<p id="hint"></p>
+<hr>
+<h2>复核与导出</h2>
+<select id="drafts" aria-label="历史草稿"><option value="">恢复未过期草稿…</option></select>
+<div class="flex"><select id="from" aria-label="原标签"></select> → <select id="to" aria-label="目标标签"></select></div>
+<button id="merge">合并匿名标签</button>
+<button id="markdown">导出 Markdown</button>
+<button id="review">导出复核标注 JSON</button>
+<small>仅存疑数字和手动标记保留前后各 5 秒原声。确认即删除，未确认片段和草稿散会后 24 小时清理。</small>
+</aside>
+<section>
+<div class="flex title"><h1>实时记录</h1><span id="mode">等待开始</span><time id="time">00:00</time></div>
+<div id="health"></div><div id="error" role="alert"></div>
+<div id="log" aria-live="polite">
+<div id="empty"><b>会议内容将在这里显示</b><p>最近 3 秒的文字和标签可能调整。点击已锁定的原文可复核或添加注释。</p></div>
+<div id="locked"></div><div id="tail"></div>
+</div>
+<button id="latest" hidden>↓ 回到最新</button>
+</section>
+</main>
+<dialog id="editor">
+<h2>复核原文</h2><p id="original"></p>
+<audio id="player" controls></audio><p id="ttl"></p>
+<button id="mark">保留此处原声</button>
+<label>更正注释（保留锁定原文）<textarea id="note" maxlength="2000" rows="3"></textarea></label>
+<div class="flex"><button id="cancel">取消</button><button class="primary" id="confirm">确认并删除原声</button></div>
+</dialog>
+</body></html>
